@@ -2,8 +2,8 @@ name: Update national average mortgage rate
 
 on:
   schedule:
-    # FRED publishes Freddie Mac's weekly survey on Thursdays around 12pm ET.
-    # Check every day at 17:30 UTC and again at 21:30 UTC so updates land the same afternoon.
+    # Freddie Mac publishes the weekly survey on Thursdays around 12pm ET.
+    # Check daily at 17:30 and 21:30 UTC so updates land the same afternoon.
     - cron: "30 17 * * *"
     - cron: "30 21 * * *"
   workflow_dispatch:
@@ -14,43 +14,115 @@ permissions:
 jobs:
   update:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch MORTGAGE30US from FRED
+      - name: Fetch latest national average rate (FRED, with Freddie Mac backup)
         run: |
-          python3 - <<'PY'
-          import csv, io, json, urllib.request, datetime
-          url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=MORTGAGE30US"
-          req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (rate-feed for elikzevachmlo.com)"})
-          text = urllib.request.urlopen(req, timeout=60).read().decode("utf-8")
-          rows = [r for r in csv.reader(io.StringIO(text)) if r]
-          data = [(d, v) for d, v in rows[1:] if v not in (".", "")]
-          date, value = data[-1]
-          prev_date, prev_value = data[-2]
-          out = {
-              "series": "MORTGAGE30US",
-              "label": "National average 30-year fixed mortgage rate",
-              "rate": round(float(value), 2),
-              "date": date,
-              "previous_rate": round(float(prev_value), 2),
-              "previous_date": prev_date,
-              "source": "Freddie Mac Primary Mortgage Market Survey, via FRED (Federal Reserve Bank of St. Louis)",
-              "source_url": "https://fred.stlouisfed.org/series/MORTGAGE30US",
-              "checked_at": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
-          }
-          old = {}
-          try:
-              old = json.load(open("rate.json"))
-          except Exception:
-              pass
-          # Only rewrite when the rate or week changed, so the repo history stays clean.
-          if old.get("rate") != out["rate"] or old.get("date") != out["date"]:
-              json.dump(out, open("rate.json", "w"), indent=2)
-              print("Updated:", out["rate"], out["date"])
-          else:
-              print("No change:", out["rate"], out["date"])
+          cat > /tmp/update_rate.py <<'PY'
+          """Update rate.json with the latest national average 30-year fixed mortgage rate.
+
+          Primary source: FRED series MORTGAGE30US (Freddie Mac PMMS).
+          Backup source: Freddie Mac's own PMMS history file.
+          Each source is tried several times with a generous timeout. If every source
+          fails, the existing rate.json is kept; the job only fails (and sends an alert)
+          when the saved rate is more than STALE_DAYS old.
+          """
+          import csv, datetime, io, json, sys, time, urllib.request
+
+          UA = {"User-Agent": "Mozilla/5.0 (rate-feed for elikzevachmlo.com)"}
+          STALE_DAYS = 10
+          ATTEMPTS = 4
+          TIMEOUT = 90
+
+
+          def fetch(url):
+              last = None
+              for attempt in range(1, ATTEMPTS + 1):
+                  try:
+                      req = urllib.request.Request(url, headers=UA)
+                      return urllib.request.urlopen(req, timeout=TIMEOUT).read().decode("utf-8-sig")
+                  except Exception as e:  # network timeouts, 5xx, etc.
+                      last = e
+                      print(f"  attempt {attempt}/{ATTEMPTS} failed for {url}: {e}")
+                      if attempt < ATTEMPTS:
+                          time.sleep(20 * attempt)
+              raise last
+
+
+          def from_fred():
+              text = fetch("https://fred.stlouisfed.org/graph/fredgraph.csv?id=MORTGAGE30US")
+              rows = [r for r in csv.reader(io.StringIO(text)) if r]
+              data = [(d, float(v)) for d, v in rows[1:] if v not in (".", "")]
+              return data, "Freddie Mac Primary Mortgage Market Survey, via FRED (Federal Reserve Bank of St. Louis)", \
+                  "https://fred.stlouisfed.org/series/MORTGAGE30US"
+
+
+          def from_freddie_mac():
+              text = fetch("https://www.freddiemac.com/pmms/docs/PMMS_history.csv")
+              reader = csv.DictReader(io.StringIO(text))
+              key = next(k for k in reader.fieldnames if k.strip().lower() == "pmms30")
+              dkey = next(k for k in reader.fieldnames if k.strip().lower() == "date")
+              data = []
+              for r in reader:
+                  v = (r.get(key) or "").strip()
+                  if not v:
+                      continue
+                  d = datetime.datetime.strptime(r[dkey].strip(), "%m/%d/%Y").date().isoformat()
+                  data.append((d, float(v)))
+              data.sort()
+              return data, "Freddie Mac Primary Mortgage Market Survey", "https://www.freddiemac.com/pmms"
+
+
+          def main():
+              try:
+                  old = json.load(open("rate.json"))
+              except Exception:
+                  old = {}
+
+              for name, source in (("FRED", from_fred), ("Freddie Mac", from_freddie_mac)):
+                  print(f"Trying {name}...")
+                  try:
+                      data, label, url = source()
+                      if len(data) < 2:
+                          raise ValueError("not enough observations")
+                      break
+                  except Exception as e:
+                      print(f"{name} unavailable: {e}")
+              else:
+                  saved = old.get("date")
+                  age = (datetime.date.today() - datetime.date.fromisoformat(saved)).days if saved else 999
+                  if age > STALE_DAYS:
+                      print(f"::error::All sources failed and the saved rate is {age} days old ({saved}).")
+                      sys.exit(1)
+                  print(f"::warning::All sources failed; keeping saved rate {old.get('rate')}% from {saved} ({age} days old).")
+                  return
+
+              (prev_date, prev_value), (date, value) = data[-2], data[-1]
+              out = {
+                  "series": "MORTGAGE30US",
+                  "label": "National average 30-year fixed mortgage rate",
+                  "rate": round(value, 2),
+                  "date": date,
+                  "previous_rate": round(prev_value, 2),
+                  "previous_date": prev_date,
+                  "source": label,
+                  "source_url": url,
+                  "checked_at": datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
+              }
+              if old.get("rate") != out["rate"] or old.get("date") != out["date"]:
+                  with open("rate.json", "w") as f:
+                      json.dump(out, f, indent=2)
+                  print("Updated:", out["rate"], out["date"], "from", label)
+              else:
+                  print("No change:", out["rate"], out["date"])
+
+
+          if __name__ == "__main__":
+              main()
           PY
+          python3 /tmp/update_rate.py
 
       - name: Commit if changed
         run: |
@@ -58,6 +130,6 @@ jobs:
             git config user.name "rate-feed-bot"
             git config user.email "rate-feed-bot@users.noreply.github.com"
             git add rate.json
-            git commit -m "Update national average rate from FRED"
+            git commit -m "Update national average rate"
             git push
           fi
