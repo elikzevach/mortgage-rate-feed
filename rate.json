@@ -1,11 +1,11 @@
 {
   "series": "MORTGAGE30US",
   "label": "National average 30-year fixed mortgage rate",
-  "rate": 7.15,
-  "date": "2026-12-17",
-  "previous_rate": 7.23,
-  "previous_date": "2026-12-10",
+  "rate": 7.21,
+  "date": "2026-12-24",
+  "previous_rate": 7.15,
+  "previous_date": "2026-12-17",
   "source": "Freddie Mac Primary Mortgage Market Survey",
   "source_url": "https://www.freddiemac.com/pmms",
-  "checked_at": "2026-12-17T21:34:50Z"
+  "checked_at": "2026-12-24T22:15:44Z"
 }
